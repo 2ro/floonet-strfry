@@ -79,6 +79,16 @@ async fn main() {
 
     let bind = cfg.bind_addr.clone();
     let app = Arc::new(App::open(cfg));
+    if app.cfg.allow_transfers {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                every.tick().await;
+                handlers::transfer::sweep_expired_offers(&app).await;
+            }
+        });
+    }
     let router = handlers::routes(app);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind");

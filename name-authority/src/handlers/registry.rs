@@ -295,16 +295,19 @@ pub async fn unregister(
         )
             .into_response();
     }
-    // Release is always allowed (no cooldown check): you can let a name go the
+    // Release has no cooldown check (only a pending transfer offer blocks it): you can let a name go the
     // instant after claiming it. Releasing is what *arms* the cooldown below,
     // which then blocks re-registering a new name for the cooldown window.
     match app.lookup(&name) {
         Some(owner) if owner == auth_pubkey => {
-            let res = app.db.lock().execute(
-                "UPDATE names SET released_at = ?2 WHERE name = ?1 AND released_at IS NULL",
-                rusqlite::params![name, unix_now()],
-            );
+            let res = app.release_name(&name, &auth_pubkey, unix_now());
             match res {
+                // A buyer may already have paid for this name.
+                Ok(0) => (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "offer_pending"})),
+                )
+                    .into_response(),
                 Ok(_) => {
                     app.record_op("namechange", &auth_pubkey);
                     tracing::info!("released {name}");

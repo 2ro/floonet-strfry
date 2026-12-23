@@ -19,6 +19,10 @@ use crate::db::App;
 use crate::util::unix_now;
 use std::sync::Arc;
 
+/// The one invoice status that grants anything: the payment reached
+/// GoblinPay's required on-chain depth. `paid` only means it was received.
+pub const INVOICE_CONFIRMED: &str = "confirmed";
+
 /// A created (or previously created) GoblinPay invoice for a grant.
 #[derive(Debug, Clone)]
 pub struct Invoice {
@@ -37,7 +41,9 @@ pub trait PayBackend: Send + Sync {
         amount_nanogrin: u64,
         memo: &str,
     ) -> Result<Invoice, String>;
-    /// Current status of an invoice: `open`, `paid` or `expired`.
+    /// Current status of an invoice: `open`, `paid` (received, still
+    /// confirming), `confirmed` or `expired`. Only [`INVOICE_CONFIRMED`]
+    /// grants anything.
     fn invoice_status(&self, invoice_id: &str) -> Result<String, String>;
 }
 
@@ -287,7 +293,7 @@ pub fn ensure_paid(app: &Arc<App>, pubkey: &str, resource: &str) -> PaidOutcome 
         if !app.cooldown_active("paidpoll", &poll_key, app.cfg.paid_poll_interval) {
             app.record_op("paidpoll", &poll_key);
             match paywall.backend.invoice_status(&grant.invoice_id) {
-                Ok(status) if status == "paid" => {
+                Ok(status) if status == INVOICE_CONFIRMED => {
                     app.mark_grant_paid(&grant.invoice_id);
                     tracing::info!("grant paid: {resource} for {pubkey}");
                     return PaidOutcome::Paid;
@@ -468,10 +474,22 @@ mod tests {
         };
         assert_eq!(id2, invoice_id);
 
-        // Settle at the backend; the next ask promotes the grant.
+        // Received but not confirmed yet: still due, on the same invoice.
         mock.statuses
             .lock()
             .insert(invoice_id.clone(), "paid".into());
+        let PaidOutcome::Due {
+            invoice_id: id3, ..
+        } = ensure_paid(&app, &pk, "name")
+        else {
+            panic!("expected Due");
+        };
+        assert_eq!(id3, invoice_id);
+
+        // Confirmed at the backend; the next ask promotes the grant.
+        mock.statuses
+            .lock()
+            .insert(invoice_id.clone(), INVOICE_CONFIRMED.into());
         assert!(matches!(ensure_paid(&app, &pk, "name"), PaidOutcome::Paid));
         // And it stays paid without further polling.
         assert!(matches!(ensure_paid(&app, &pk, "name"), PaidOutcome::Paid));

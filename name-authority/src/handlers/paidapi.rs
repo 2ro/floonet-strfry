@@ -17,7 +17,7 @@ use crate::auth::verify_nip98;
 use crate::config::PayMode;
 use crate::db::App;
 use crate::names::valid_pubkey_hex;
-use crate::paid::{ensure_paid, payment_required_json, PaidOutcome};
+use crate::paid::{ensure_paid, payment_required_json, PaidOutcome, INVOICE_CONFIRMED};
 use crate::util::{client_ip, ct_eq};
 use axum::{
     extract::{Path, State},
@@ -228,7 +228,7 @@ pub async fn goblinpay_webhook(
                 .transpose()
                 .ok()
                 .flatten()
-                .map(|s| s == "paid")
+                .map(|s| s == INVOICE_CONFIRMED)
                 .unwrap_or(false)
         })
         .await
