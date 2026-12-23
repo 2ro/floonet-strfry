@@ -958,3 +958,103 @@ async fn transfers_work_with_pay_mode_active() {
     assert_eq!(json["pubkey"], buyer.public_key().to_hex());
     assert_eq!(json["nip05"], "alice@floonet.example");
 }
+
+// --- offer end and name release ---------------------------------------------
+
+fn expire_at(app: &Arc<App>, offer_id: &str, expiration: i64) {
+    app.db
+        .lock()
+        .execute(
+            "UPDATE offers SET expiration = ?2 WHERE offer_id = ?1",
+            rusqlite::params![offer_id, expiration],
+        )
+        .unwrap();
+}
+
+fn release_req(owner: &Keys, name: &str, age_secs: i64) -> Request<Body> {
+    let path = format!("/api/v1/register/{name}");
+    Request::builder()
+        .method("DELETE")
+        .uri(&path)
+        .header(
+            "authorization",
+            nip98_header_aged(owner, "DELETE", &path, &[], age_secs),
+        )
+        .header("x-real-ip", "10.5.0.1")
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn grace_runs_from_signed_expiration() {
+    let (app, node) = transfer_app();
+    let (seller, buyer) = (Keys::generate(), Keys::generate());
+    let (recipient, addr) = grin_wallet();
+    let (sender, _) = grin_wallet();
+    seed_name(&app, "alice", &seller.public_key().to_hex());
+    let id = lodge_ok(&app, &seller, "alice", &buyer, &addr).await;
+    let excess = rand_excess();
+    let proof = build_proof(&recipient, &sender, PRICE, &excess);
+    node.set_kernel(&hex::encode(excess), 900, 10);
+
+    // Long expired, and this claim is the first request to notice.
+    expire_at(&app, &id, now() - app.cfg.transfer_claim_grace - 60);
+    let (status, json) = send(app.clone(), claim_req(&buyer, &id, &proof, "10.5.0.2")).await;
+    assert_eq!(status, StatusCode::GONE, "{json}");
+    assert_eq!(json["error"], "offer_expired");
+}
+
+#[tokio::test]
+async fn sweep_records_end_height_and_keeps_grace() {
+    let (app, node) = transfer_app();
+    let (seller, buyer) = (Keys::generate(), Keys::generate());
+    let (recipient, addr) = grin_wallet();
+    let (sender, _) = grin_wallet();
+    seed_name(&app, "alice", &seller.public_key().to_hex());
+    let id = lodge_ok(&app, &seller, "alice", &buyer, &addr).await;
+    let (early, late) = (rand_excess(), rand_excess());
+    node.set_kernel(&hex::encode(early), 900, 200);
+    node.set_kernel(&hex::encode(late), 1050, 50);
+
+    expire_at(&app, &id, now() - 30);
+    handlers::transfer::sweep_expired_offers(&app).await;
+    node.set_tip(1100);
+    assert_eq!(app.get_offer(&id).unwrap().end_height, Some(1000));
+
+    // Paid after the offer ended: refused. Paid before: honored.
+    let proof = build_proof(&recipient, &sender, PRICE, &late);
+    let (status, _) = send(app.clone(), claim_req(&buyer, &id, &proof, "10.5.0.3")).await;
+    assert_eq!(status, StatusCode::GONE);
+    let proof = build_proof(&recipient, &sender, PRICE, &early);
+    let (status, json) = send(app.clone(), claim_req(&buyer, &id, &proof, "10.5.0.3")).await;
+    assert_eq!(status, StatusCode::CREATED, "{json}");
+}
+
+#[tokio::test]
+async fn release_waits_for_pending_offer() {
+    let (app, _node) = transfer_app();
+    let (seller, buyer) = (Keys::generate(), Keys::generate());
+    let (_r, addr) = grin_wallet();
+    seed_name(&app, "alice", &seller.public_key().to_hex());
+    let id = lodge_ok(&app, &seller, "alice", &buyer, &addr).await;
+
+    // Live, then revoked but within the claim grace: the buyer may have paid.
+    let (status, json) = send(app.clone(), release_req(&seller, "alice", 0)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json["error"], "offer_pending");
+    let (status, _) = send(app.clone(), revoke_req(&seller, &id, "10.5.0.4")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(app.clone(), release_req(&seller, "alice", 1)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Once the grace is over the name can go.
+    app.db
+        .lock()
+        .execute(
+            "UPDATE offers SET state_changed_at = ?1",
+            [now() - app.cfg.transfer_claim_grace - 60],
+        )
+        .unwrap();
+    let (status, json) = send(app.clone(), release_req(&seller, "alice", 2)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+}

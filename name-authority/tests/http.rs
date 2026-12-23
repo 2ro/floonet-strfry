@@ -329,7 +329,7 @@ async fn paid_name_402_then_registers_after_payment() {
     assert_eq!(j2["invoice_id"], invoice_id.as_str());
 
     // Settle the invoice at the (mock) backend; the retry now succeeds.
-    mock.statuses.lock().insert(invoice_id, "paid".into());
+    mock.statuses.lock().insert(invoice_id, "confirmed".into());
     let (s3, j3) = send(app.clone(), register_req_aged(&keys, "alice", 2)).await;
     assert_eq!(s3, StatusCode::CREATED);
     assert_eq!(j3["nip05"], "alice@floonet.example");
@@ -348,7 +348,7 @@ async fn paid_name_does_not_quote_for_invalid_or_taken_names() {
     // Pay and claim as alice.
     let (_, j) = send(app.clone(), register_req(&alice, "alice")).await;
     let invoice_id = j["invoice_id"].as_str().unwrap().to_string();
-    mock.statuses.lock().insert(invoice_id, "paid".into());
+    mock.statuses.lock().insert(invoice_id, "confirmed".into());
     let (s, _) = send(app.clone(), register_req_aged(&alice, "alice", 1)).await;
     assert_eq!(s, StatusCode::CREATED);
 
@@ -415,7 +415,7 @@ async fn paid_status_reflects_write_grants() {
     assert_eq!(j3["paid"], false);
 
     // Settle; the status endpoint (which the relay plugin polls) flips.
-    mock.statuses.lock().insert(invoice_id, "paid".into());
+    mock.statuses.lock().insert(invoice_id, "confirmed".into());
     let (_, j4) = send(app.clone(), paid_req(&pk)).await;
     assert_eq!(j4["paid"], true);
 }
@@ -482,7 +482,7 @@ async fn goblinpay_webhook_nudges_grant_to_paid() {
     // Settle at the backend, then deliver the signed webhook nudge.
     mock.statuses
         .lock()
-        .insert(invoice_id.clone(), "paid".into());
+        .insert(invoice_id.clone(), "confirmed".into());
     let payload = serde_json::json!({
         "event_id": "evt-1",
         "event_type": "payment.confirmed",

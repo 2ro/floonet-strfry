@@ -217,6 +217,40 @@ impl App {
             .is_ok()
     }
 
+    /// Offers still marked `live` whose signed expiration has passed.
+    pub fn overdue_offers(&self, now: i64) -> rusqlite::Result<Vec<OfferRow>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT offer_id, event_json, name, seller_pubkey, buyer_pubkey, \
+             price_nanogrin, proof_address, expiration, status, end_height, \
+             state_changed_at, created_at FROM offers \
+             WHERE status = 'live' AND expiration < ?1",
+        )?;
+        let rows = stmt.query_map([now], map_offer)?;
+        rows.collect()
+    }
+
+    /// Release a name owned by `owner`. With transfers enabled this refuses
+    /// (returns 0 rows) while a buyer could still claim the name: an offer is
+    /// live, or ended less than the claim grace ago. One statement, so an
+    /// offer cannot be lodged between the check and the release.
+    pub fn release_name(&self, name: &str, owner: &str, now: i64) -> rusqlite::Result<usize> {
+        self.db.lock().execute(
+            "UPDATE names SET released_at = ?3 \
+             WHERE name = ?1 AND pubkey = ?2 AND released_at IS NULL \
+             AND NOT (?4 AND EXISTS (SELECT 1 FROM offers \
+                 WHERE offers.name = ?1 AND seller_pubkey = ?2 AND status != 'consumed' \
+                 AND MIN(expiration, COALESCE(state_changed_at, expiration)) + ?5 >= ?3))",
+            rusqlite::params![
+                name,
+                owner,
+                now,
+                self.cfg.allow_transfers,
+                self.cfg.transfer_claim_grace
+            ],
+        )
+    }
+
     /// Insert a fresh `live` offer. Returns the number of rows (1) or a db
     /// error; a primary-key clash means the same offer id was already lodged.
     #[allow(clippy::too_many_arguments)]

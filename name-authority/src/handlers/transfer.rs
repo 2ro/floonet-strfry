@@ -95,7 +95,8 @@ fn claim_success(name: &str, domain: &str, buyer: &str) -> Value {
 /// Lazily settle an offer that is `live` in the database but past its
 /// expiration: transition it to `expired` and record the chain tip as
 /// `end_height` at the moment the authority first observes the expiry (spec
-/// section 5). If the node is unreachable we still expire it but leave
+/// section 5). The claim grace runs from the signed expiration itself, so an
+/// offer nobody looked at does not stay claimable. If the node is unreachable we still expire it but leave
 /// `end_height` NULL, which fails a late claim closed. Returns the offer as it
 /// now stands.
 async fn settle_expiry(app: &Arc<App>, offer: OfferRow, now: i64) -> OfferRow {
@@ -106,8 +107,32 @@ async fn settle_expiry(app: &Arc<App>, offer: OfferRow, now: i64) -> OfferRow {
         Some(node) => node.tip_height().await.ok().map(|h| h as i64),
         None => None,
     };
-    let _ = app.mark_offer_dead(&offer.offer_id, "expired", end_height, now);
+    let _ = app.mark_offer_dead(&offer.offer_id, "expired", end_height, offer.expiration);
     app.get_offer(&offer.offer_id).unwrap_or(offer)
+}
+
+/// Settle every offer that expired since the last sweep, so `end_height` is
+/// recorded close to the real expiry instead of whenever someone next looks.
+/// Skipped while the node is unreachable; the next sweep retries.
+pub async fn sweep_expired_offers(app: &Arc<App>) {
+    let now = unix_now();
+    let overdue = match app.overdue_offers(now) {
+        Ok(rows) if !rows.is_empty() => rows,
+        Ok(_) => return,
+        Err(e) => return tracing::warn!("expired offer sweep failed: {e}"),
+    };
+    let Some(node) = &app.node else { return };
+    let Ok(tip) = node.tip_height().await else {
+        return;
+    };
+    for offer in overdue {
+        let _ = app.mark_offer_dead(
+            &offer.offer_id,
+            "expired",
+            Some(tip as i64),
+            offer.expiration,
+        );
+    }
 }
 
 /// POST /api/v1/transfer/offer - lodge a seller-signed offer.
@@ -198,6 +223,8 @@ pub async fn lodge_offer(
     if app.lookup(&name).as_deref() != Some(seller.as_str()) {
         return err(StatusCode::FORBIDDEN, "not the owner");
     }
+    // Offers past their expiration end here, before a new one can start.
+    sweep_expired_offers(&app).await;
     // At most one live offer per name.
     if app.live_offer_for_name(&name, now) {
         return err(StatusCode::CONFLICT, "offer_exists");

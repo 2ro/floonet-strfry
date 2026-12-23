@@ -64,7 +64,8 @@ ln -sf ../sites-available/$DOMAIN.conf /etc/nginx/sites-enabled/$DOMAIN.conf
 nginx -t && nginx -s reload
 
 echo "==> start the authority (paid-name mode)"
-systemctl enable --now floonet-authority
+systemctl enable floonet-authority
+systemctl restart floonet-authority   # a re-deploy must load the new binary
 sleep 1
 systemctl --no-pager --full status floonet-authority | head -5
 curl -fsS "http://127.0.0.1:$PORT/api/v1/health" && echo " <- local health ok"
